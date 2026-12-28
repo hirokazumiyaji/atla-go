@@ -359,6 +359,74 @@ func TestRedactStderr(t *testing.T) {
 	}
 }
 
+// TestRedactStderrPasswordForms guards against Atlas (or net/url) echoing a
+// URL-decoded or URL-encoded form of the configured password that the raw
+// DSN substring alone would miss — e.g. DSN `p%40ssword` vs echo `p@ssword`.
+func TestRedactStderrPasswordForms(t *testing.T) {
+	cases := []struct {
+		name string
+		dsn  string
+		// echoes are stderr snippets that may contain any derived form of the
+		// configured password. None of those forms may survive redaction.
+		echoes []string
+	}{
+		{
+			name: "encoded DSN, decoded echo",
+			dsn:  "postgres://user:p%40ssword@db/app",
+			echoes: []string{
+				`invalid port ":p@ssword" after host`,
+				`auth failed for password p@ssword`,
+				`dial postgres://user:p@ssword@db/app: refused`,
+				`still has encoded p%40ssword in the middle`,
+			},
+		},
+		{
+			name: "decoded DSN, encoded echo",
+			dsn:  "postgres://user:p@ssword@db/app",
+			echoes: []string{
+				`invalid URL escape "p%40ssword"`,
+				`auth failed for password p%40ssword`,
+				`dial postgres://user:p%40ssword@db/app: refused`,
+				`still has decoded p@ssword in the middle`,
+			},
+		},
+		{
+			name: "space-encoded DSN",
+			dsn:  "postgres://user:pass%20word@db/app",
+			echoes: []string{
+				`invalid port ":pass word" after host`,
+				`rejecting password "pass word"`,
+				`raw form pass%20word also echoed`,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, password, ok := credentialParts(tc.dsn)
+			if !ok {
+				t.Fatalf("credentialParts(%q) failed", tc.dsn)
+			}
+			forms := passwordForms(password)
+			if len(forms) == 0 {
+				t.Fatalf("passwordForms(%q) returned no forms", password)
+			}
+			for _, echo := range tc.echoes {
+				got := redactStderr(echo, tc.dsn)
+				for _, form := range forms {
+					if form == "" {
+						continue
+					}
+					if strings.Contains(got, form) {
+						t.Errorf("redactStderr(%q, %q) = %q; still contains password form %q",
+							echo, tc.dsn, got, form)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestCappedBuffer(t *testing.T) {
 	w := &cappedBuffer{max: 5}
 	if n, err := w.Write([]byte("abcdefgh")); n != 8 || err != nil {
