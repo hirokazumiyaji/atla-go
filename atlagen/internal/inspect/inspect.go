@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -200,23 +202,73 @@ func redactStderr(msg string, urls ...string) string {
 			search = start + len("xxxxx")
 		}
 
-		// Atlas parse errors can echo just the password, e.g.
-		// `invalid port ":secret" after host`.
-		msg = strings.ReplaceAll(msg, ":"+password, ":xxxxx")
+		// Atlas and net/url may echo the raw password, its URL-decoded form
+		// (DSN `p%40ssword` → `p@ssword`), or a re-encoded variant.
+		forms := passwordForms(password)
+		for _, form := range forms {
+			msg = strings.ReplaceAll(msg, ":"+form, ":xxxxx")
+			// Bare forms need length so a one-byte password like "e" does not
+			// rewrite unrelated text such as "encoding".
+			if len(form) >= 3 {
+				msg = strings.ReplaceAll(msg, form, "xxxxx")
+			}
+		}
 
-		// A URL-escape error echoes "%xx" from the password.
-		for i := 0; i < len(password); i++ {
-			if password[i] != '%' {
-				continue
+		// A URL-escape error echoes "%xx" from the password. Run after the
+		// full-form replaces so "%40" cannot turn "p%40ssword" into
+		// "pxxxxxssword" before the whole secret is masked.
+		for _, form := range forms {
+			for i := 0; i < len(form); i++ {
+				if form[i] != '%' {
+					continue
+				}
+				frag := form[i:]
+				if len(frag) > 3 {
+					frag = frag[:3]
+				}
+				msg = strings.ReplaceAll(msg, frag, "xxxxx")
 			}
-			frag := password[i:]
-			if len(frag) > 3 {
-				frag = frag[:3]
-			}
-			msg = strings.ReplaceAll(msg, frag, "xxxxx")
 		}
 	}
 	return msg
+}
+
+// passwordForms returns the configured password and every URL-decoded or
+// URL-encoded variant Atlas or net/url might echo. Empty strings are omitted;
+// callers must still avoid bare-replacing trivial short forms.
+func passwordForms(password string) []string {
+	if password == "" {
+		return nil
+	}
+	seen := map[string]struct{}{password: {}}
+	forms := []string{password}
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		forms = append(forms, s)
+	}
+	addEscapes := func(s string) {
+		add(url.PathEscape(s))
+		add(url.QueryEscape(s))
+	}
+	if dec, err := url.PathUnescape(password); err == nil {
+		add(dec)
+		addEscapes(dec)
+	}
+	if dec, err := url.QueryUnescape(password); err == nil {
+		add(dec)
+		addEscapes(dec)
+	}
+	addEscapes(password)
+	// Longer forms first so a replace of "p%40ssword" is not spoiled by a
+	// earlier "%40" fragment rewrite that would leave "pxxxxxssword".
+	sort.Slice(forms, func(i, j int) bool { return len(forms[i]) > len(forms[j]) })
+	return forms
 }
 
 // credentialParts returns the "user:password" part of a URL and its password.
